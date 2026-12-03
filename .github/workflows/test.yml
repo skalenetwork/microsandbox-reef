@@ -25,7 +25,9 @@ jobs:
       - run: cargo test --locked
       - run: cargo install cargo-audit --version 0.22.2 --locked
       # RUSTSEC-2023-0071: rsa has no fix and russh pins it; reef's keys are ed25519
-      - run: cargo audit --deny unsound --deny yanked --ignore RUSTSEC-2023-0071
+      # RUSTSEC-2026-0620: age pins curve25519-dalek 4, which has no fix and is affected only
+      # when built on nightly; releases build on stable and the 5.x copy is patched
+      - run: cargo audit --deny unsound --deny yanked --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0620
 
   site-audit:
     runs-on: ubuntu-latest
