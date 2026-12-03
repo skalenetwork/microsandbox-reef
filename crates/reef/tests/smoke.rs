@@ -172,6 +172,13 @@ fn full_agent_journey() {
 
     reef.sh("echo keep > /root/marker");
     reef.ok(&["agent", "stop", &reef.agent]);
+    let (ran, refused) = reef.run(&["agent", "exec", &reef.agent, "--", "true"]);
+    assert!(!ran, "exec must refuse a stopped agent: {refused}");
+    let stopped = reef.ok(&["agent", "get", &reef.agent, "--json"]);
+    assert!(
+        stopped.contains(r#""vm": "stopped""#),
+        "exec must not boot a stopped agent: {stopped}"
+    );
     reef.ok(&["agent", "start", &reef.agent]);
     let marker = reef.sh("cat /root/marker");
     assert!(

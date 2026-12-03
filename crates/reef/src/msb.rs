@@ -1,12 +1,9 @@
 use crate::secrets::Secret;
 use crate::vmm::{VmConfig, Vmm};
 use anyhow::{Context, Result, bail};
-use microsandbox::backend::LocalBackend;
 use microsandbox::protocol::message::MessageType;
 use microsandbox::protocol::tcp::{TcpClose, TcpConnect, TcpConnected, TcpData, TcpEof, TcpFailed};
-use microsandbox::sandbox::{
-    FsOpenOptions, RlimitResource, SandboxFsOps, SandboxHandle, SandboxStatus,
-};
+use microsandbox::sandbox::{FsOpenOptions, RlimitResource, SandboxFsOps, SandboxStatus};
 use microsandbox::size::SizeExt;
 use microsandbox::{
     AgentClient, ExecEvent, MicrosandboxError, NetworkPolicy, NetworkProfile, Sandbox,
@@ -37,7 +34,6 @@ pub struct Msb {
 
 impl Msb {
     pub fn new(state_dir: &Path) -> Result<Self> {
-        microsandbox::set_default_backend(LocalBackend::lazy()?);
         let canonical = state_dir
             .canonicalize()
             .unwrap_or_else(|_| state_dir.to_owned());
@@ -49,18 +45,19 @@ impl Msb {
         })
     }
 
-    async fn owned(&self) -> Result<Vec<SandboxHandle>> {
+    async fn owned(&self) -> Result<Vec<Sandbox>> {
         let mut handles = Vec::new();
         let mut cursor = None;
         loop {
-            let page = Sandbox::list_with(|list| {
-                let list = list.label(STATE_LABEL, &self.state_id);
-                match cursor.take() {
-                    Some(cursor) => list.cursor(cursor),
-                    None => list,
-                }
-            })
-            .await?;
+            let page = Sandbox::local()
+                .list_with(|list| {
+                    let list = list.label(STATE_LABEL, &self.state_id);
+                    match cursor.take() {
+                        Some(cursor) => list.cursor(cursor),
+                        None => list,
+                    }
+                })
+                .await?;
             handles.extend(page.sandboxes);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
@@ -72,8 +69,9 @@ impl Msb {
 
 impl Vmm for Msb {
     async fn status(&self, name: &str) -> Result<Option<VmStatus>> {
-        match Sandbox::get(name).await {
-            Ok(handle) => Ok(Some(map_status(handle.status_snapshot()))),
+        let status = async { Sandbox::local().get(name).await?.status().await };
+        match status.await {
+            Ok(status) => Ok(Some(map_status(status))),
             Err(MicrosandboxError::SandboxNotFound(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -81,15 +79,18 @@ impl Vmm for Msb {
 
     async fn prepare(&self, config: &VmConfig<'_>) -> Result<()> {
         for mount in &config.volumes {
-            match Volume::get(&mount.name).await {
-                Ok(volume) if volume.quota_mib() != Some(mount.quota_mib) => bail!(
+            let quota = match Volume::local().get(&mount.name).await {
+                Ok(volume) => volume.quota_mib().await?,
+                Err(MicrosandboxError::VolumeNotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if quota != Some(mount.quota_mib) {
+                bail!(
                     "volume {} exists with a different size than the role's {} MiB; \
                      msb cannot resize a volume, so declare a new volume entry",
                     mount.name,
                     mount.quota_mib
-                ),
-                Ok(_) | Err(MicrosandboxError::VolumeNotFound(_)) => {}
-                Err(e) => return Err(e.into()),
+                );
             }
         }
         pull(&config.role.image)
@@ -97,7 +98,8 @@ impl Vmm for Msb {
 
     async fn create(&self, config: VmConfig<'_>) -> Result<()> {
         let role = config.role;
-        let mut builder = Sandbox::builder(&config.name)
+        let mut builder = Sandbox::local()
+            .builder(&config.name)
             .image(role.image.as_str())
             .cpus(role.resources.vcpus)
             .memory(role.resources.memory_mib)
@@ -155,7 +157,7 @@ impl Vmm for Msb {
     }
 
     async fn modify(&self, name: &str, env: BTreeMap<&EnvKey, Option<&String>>) -> Result<()> {
-        let mut builder = Sandbox::get(name).await?.modify().next_start();
+        let mut builder = Sandbox::local().get(name).await?.modify().next_start();
         for (key, value) in env {
             builder = match value {
                 Some(value) => builder.env(key.as_str(), value.as_str()),
@@ -167,17 +169,17 @@ impl Vmm for Msb {
     }
 
     async fn start(&self, name: &str) -> Result<()> {
-        Sandbox::start_detached(name).await?;
+        drop(Sandbox::local().start_detached(name).await?);
         Ok(())
     }
 
     async fn stop(&self, name: &str) -> Result<()> {
-        halt(&Sandbox::get(name).await?).await
+        halt(&Sandbox::local().get(name).await?).await
     }
 
     async fn remove(&self, name: &str) -> Result<()> {
-        let Some(handle) = self.owned().await?.into_iter().find(|h| h.name() == name) else {
-            return match Sandbox::get(name).await {
+        let Some(sandbox) = self.owned().await?.into_iter().find(|h| h.name() == name) else {
+            return match Sandbox::local().get(name).await {
                 Err(MicrosandboxError::SandboxNotFound(_)) => Ok(()),
                 Err(e) => Err(e.into()),
                 Ok(_) => bail!(
@@ -186,15 +188,15 @@ impl Vmm for Msb {
                 ),
             };
         };
-        if map_status(handle.status_snapshot()) == VmStatus::Running {
-            halt(&handle).await?;
+        if map_status(sandbox.status().await?) == VmStatus::Running {
+            halt(&sandbox).await?;
         }
-        handle.remove().await?;
+        sandbox.destroy().await?;
         Ok(())
     }
 
     async fn remove_volume(&self, name: &str) -> Result<()> {
-        match Volume::remove(name).await {
+        match Volume::local().remove(name).await {
             Ok(()) | Err(MicrosandboxError::VolumeNotFound(_)) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -209,7 +211,8 @@ impl Msb {
         value: &Secret,
         binding: &SecretBinding,
     ) -> Result<()> {
-        Sandbox::get(name)
+        Sandbox::local()
+            .get(name)
             .await?
             .modify()
             .secret(|s| {
@@ -227,12 +230,12 @@ impl Msb {
     }
 
     pub async fn ssh(&self, name: &str) -> Result<i32> {
-        let sandbox = Sandbox::get(name).await?.connect().await?;
+        let sandbox = running(name).await?;
         Ok(sandbox.ssh().connect().await?.attach().await?)
     }
 
     pub async fn serve(&self, name: &str, key: &str) -> Result<()> {
-        let sandbox = Sandbox::get(name).await?.connect().await?;
+        let sandbox = running(name).await?;
         let server = sandbox
             .ssh()
             .server_with(|s| s.authorized_key(key).host_key_path(&self.host_key))
@@ -242,11 +245,7 @@ impl Msb {
 
     pub async fn exec(&self, name: &str, command: &[String]) -> Result<i32> {
         let (cmd, args) = command.split_first().context("empty command")?;
-        let sandbox = Sandbox::get(name)
-            .await?
-            .connect()
-            .await
-            .context("agent VM is not running")?;
+        let sandbox = running(name).await?;
         let mut handle = sandbox.exec_stream(cmd, args).await?;
         loop {
             match handle.recv().await {
@@ -269,11 +268,7 @@ impl Msb {
     }
 
     pub async fn listening(&self, name: &str) -> Result<BTreeSet<u16>> {
-        let sandbox = Sandbox::get(name)
-            .await?
-            .connect()
-            .await
-            .context("agent VM is not running")?;
+        let sandbox = running(name).await?;
         let fs = sandbox.fs();
         let mut ports = read_ports(&fs, "/proc/net/tcp")
             .await
@@ -283,12 +278,8 @@ impl Msb {
     }
 
     pub async fn forward(&self, name: &str, host: &str, ports: &[(u16, u16)]) -> Result<()> {
-        let sandbox = Sandbox::get(name)
-            .await?
-            .connect()
-            .await
-            .context("agent VM is not running")?;
-        let client = sandbox.client_arc();
+        let sandbox = running(name).await?;
+        let client = sandbox.client().await?;
         let mut serve = tokio::task::JoinSet::new();
         for &(local, guest) in ports {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", local))
@@ -333,24 +324,32 @@ impl Msb {
     }
 }
 
-async fn halt(handle: &SandboxHandle) -> Result<()> {
-    if handle.status_snapshot() == SandboxStatus::Paused {
-        handle.resume().await?;
+async fn running(name: &str) -> Result<Sandbox> {
+    let sandbox = Sandbox::local().get(name).await?;
+    if sandbox.status().await? != SandboxStatus::Running {
+        bail!("agent VM is not running");
     }
-    match handle.stop_with_timeout(STOP_GRACE).await {
-        Err(MicrosandboxError::StopTimeout { .. }) => handle.kill().await?,
+    Ok(sandbox)
+}
+
+async fn halt(sandbox: &Sandbox) -> Result<()> {
+    if sandbox.status().await? == SandboxStatus::Paused {
+        sandbox.resume().await?;
+    }
+    match sandbox.stop_with_timeout(STOP_GRACE).await {
+        Err(MicrosandboxError::StopTimeout { .. }) => sandbox.kill().await?,
         result => result?,
     }
     Ok(())
 }
 
-async fn read_ports(fs: &SandboxFsOps<'_>, path: &str) -> Result<BTreeSet<u16>> {
+async fn read_ports(fs: &SandboxFsOps, path: &str) -> Result<BTreeSet<u16>> {
     let options = FsOpenOptions {
         read: true,
         ..FsOpenOptions::default()
     };
     let handle = fs.open_file(path, options).await?;
-    let data = fs.read_handle(handle, 0, Some(PROC_NET_LIMIT)).await;
+    let data = fs.read_handle(&handle, 0, Some(PROC_NET_LIMIT)).await;
     fs.close_handle(handle).await?;
     Ok(listening_ports(&String::from_utf8_lossy(&data?)))
 }
